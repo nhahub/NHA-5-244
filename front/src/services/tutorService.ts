@@ -1,6 +1,19 @@
 import { sendN8nEvent } from './n8nService';
-import { askGeminiTutor, hasGeminiKey, getLastGeminiError } from './geminiService';
+import { askGeminiTutor, hasGeminiKey, getLastGeminiError, TutorLanguage } from './geminiService';
 import { db } from './mockDatabase';
+
+const LANG_KEY = 'eduflow_ai_lang';
+export function getTutorLanguage(): TutorLanguage {
+  try {
+    const v = localStorage.getItem(LANG_KEY);
+    return v === 'en' || v === 'ar' ? v : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+export function setTutorLanguage(l: TutorLanguage) {
+  try { localStorage.setItem(LANG_KEY, l); } catch { /* ignore */ }
+}
 
 export interface TutorStudent {
   id: string;
@@ -22,10 +35,15 @@ export async function askTutor(student: TutorStudent, question: string): Promise
     .slice(0, -2) // drop the question + placeholder reply just added
     .map((m) => ({ sender: m.sender as 'user' | 'assistant', message: m.message }));
 
+  const language = getTutorLanguage();
+  // Only an explicit language choice adds an instruction; "auto" lets the agent follow the user's language.
+  const langNote = language === 'en' ? '\n\n(Reply in English.)' : language === 'ar' ? '\n\n(Reply in Arabic, keep technical terms in English.)' : '';
+
   try {
     const res = await sendN8nEvent('ai_tutor_chat', {
-      question,
-      grade: student.grade_level || 'المرحلة الإعدادية',
+      question: question + langNote,
+      language,
+      grade: student.grade_level || 'Preparatory stage',
       student_name: student.full_name,
       student_id: student.id,
       conversation_id: `student-${student.id}`,
@@ -38,14 +56,14 @@ export async function askTutor(student: TutorStudent, question: string): Promise
   }
 
   try {
-    const answer = await askGeminiTutor(question, student.grade_level || 'المرحلة الإعدادية', history);
+    const answer = await askGeminiTutor(question, student.grade_level || 'Preparatory stage', history, language);
     if (answer) return { text: answer, ok: true };
   } catch (err) {
     console.warn('Gemini tutor error', err);
   }
 
   const why = !hasGeminiKey()
-    ? 'مفتاح Gemini غير مضبوط (VITE_GEMINI_API_KEY).'
-    : `تعذر الاتصال بنموذج Gemini (${getLastGeminiError() || 'سبب غير معروف'}).`;
-  return { text: `⚠️ المعلم الذكي مش قادر يرد دلوقتي. ${why} جرّب تاني بعد شوية.`, ok: false };
+    ? 'The Gemini API key is not configured (VITE_GEMINI_API_KEY).'
+    : `Could not reach the Gemini model (${getLastGeminiError() || 'unknown reason'}).`;
+  return { text: `⚠️ The AI Tutor is unavailable right now. ${why} Please try again shortly.`, ok: false };
 }

@@ -59,11 +59,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin }) => {
 
   // User management actions (delete / change role)
   const [userActionMsg, setUserActionMsg] = useState('');
-  const handleDeleteUser = (userId: string, name: string) => {
-    if (!window.confirm(`حذف (${name}) نهائياً؟ سيتم مسح كل بياناته من المنظومة ولا يمكن التراجع.`)) return;
-    const res = db.deleteUserByAdmin(userId, currentAdmin.id);
-    setUserActionMsg(res.message);
-    setTimeout(() => setUserActionMsg(''), 3500);
+  const handleDeleteUser = async (userId: string, name: string) => {
+    const summary = db.describeUserDeletion(userId);
+    if (!window.confirm(`حذف (${name}) نهائياً؟\n${summary}\nلا يمكن التراجع.`)) return;
+    setUserActionMsg('جاري الحذف من السيرفر...');
+    try {
+      const res = await db.deleteUserByAdmin(userId, currentAdmin.id);
+      setUserActionMsg(res.message);
+      setTimeout(() => setUserActionMsg(''), res.success ? 4000 : 9000);
+    } catch (err: any) {
+      setUserActionMsg('حصل خطأ غير متوقع أثناء الحذف: ' + (err?.message || err));
+      setTimeout(() => setUserActionMsg(''), 9000);
+    }
   };
   const handleChangeUserRole = (userId: string, newRole: 'student' | 'teacher' | 'parent' | 'assistant' | 'admin') => {
     const res = db.updateUserRoleByAdmin(userId, newRole, currentAdmin.id);

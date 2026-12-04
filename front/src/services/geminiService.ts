@@ -133,14 +133,23 @@ export async function generateLessonWithGemini(
 /**
  * Live AI tutor chat with Gemini. `history` = earlier turns (oldest first) so follow-ups work.
  */
+export type TutorLanguage = 'auto' | 'en' | 'ar';
+
+function languageRule(lang: TutorLanguage): string {
+  if (lang === 'en') return 'Always reply in English.';
+  if (lang === 'ar') return 'Always reply in clear Arabic, keeping technical and subject terms in English where natural.';
+  return 'Reply in the language the student writes in. Default to English. If the student writes Arabic, reply in clear Arabic and keep technical and subject terms in English where natural.';
+}
+
 export async function askGeminiTutor(
   studentQuestion: string,
-  gradeLevel: string = 'المرحلة الإعدادية',
-  history: { sender: 'user' | 'assistant'; message: string }[] = []
+  gradeLevel: string = 'Preparatory stage',
+  history: { sender: 'user' | 'assistant'; message: string }[] = [],
+  language: TutorLanguage = 'auto'
 ): Promise<string | null> {
   if (!GEMINI_API_KEY) return null;
 
-  const system = `أنت "المعلم الذكي" في منصة EduFlow التعليمية. تتحدث بلطف وتشجيع مع طالب في ${gradeLevel}. أجب عن سؤال الطالب الحالي مباشرة وبالتحديد (لا تكرر ترحيباً عاماً)، بشرح علمي مبسط في 3-6 أسطر مع مثال من الحياة أو المنهج المصري، وباللغة العربية المبسطة، واختم بتشجيع قصير.`;
+  const system = `You are the AI Tutor of the EduFlow learning platform, speaking with a student in ${gradeLevel} (Egyptian curriculum). Be professional, clear and encouraging, like a good teacher. No slang, no filler, no excessive emojis. Answer the student's current question directly and precisely, without repeating a generic greeting. Give a concise explanation in 3 to 6 lines, with a practical example from daily life or the curriculum when it helps, and finish with one short, encouraging line. ${languageRule(language)}`;
 
   const contents = [
     ...history.slice(-8).map((m) => ({

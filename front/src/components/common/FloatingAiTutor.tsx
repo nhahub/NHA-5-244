@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Profile, AiMessage } from '../../types/database';
 import { db } from '../../services/mockDatabase';
-import { askTutor } from '../../services/tutorService';
+import { askTutor, getTutorLanguage, setTutorLanguage } from '../../services/tutorService';
 
 interface FloatingAiTutorProps {
   currentStudent: Profile;
@@ -52,6 +52,8 @@ export const FloatingAiTutor: React.FC<FloatingAiTutorProps> = ({ currentStudent
     return unsubscribe;
   }, [currentStudent.id]);
 
+  const [aiLang, setAiLang] = useState(getTutorLanguage());
+
   const handleSend = async (textToSend?: string) => {
     const query = (textToSend || chatInput).trim();
     if (!query || isTyping) return;
@@ -77,9 +79,9 @@ export const FloatingAiTutor: React.FC<FloatingAiTutorProps> = ({ currentStudent
   };
 
   const quickPrompts = [
-    { text: '💡 لخص لي أهم نقاط درس اليوم', icon: Lightbulb },
-    { text: '❓ اطرح عليّ سؤالاً ذكياً لاختباري', icon: HelpCircle },
-    { text: '📖 كيف أستذكر هذا المنهج بأعلى كفاءة؟', icon: BookOpen },
+    { text: '💡 Summarize the key points of today\'s lesson', icon: Lightbulb },
+    { text: '❓ Ask me a smart question to test my understanding', icon: HelpCircle },
+    { text: '📖 How can I study this curriculum most effectively?', icon: BookOpen },
   ];
 
   return (
@@ -138,7 +140,21 @@ export const FloatingAiTutor: React.FC<FloatingAiTutorProps> = ({ currentStudent
               <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
               <span>مدعوم بنموذج Google Gemini وذاكرة المنهج</span>
             </span>
-            <span className="text-[10px] text-indigo-600/80 font-medium">متاح 24/7</span>
+            <select
+              value={aiLang}
+              onChange={(e) => {
+                const v = e.target.value as 'auto' | 'en' | 'ar';
+                setAiLang(v);
+                setTutorLanguage(v);
+              }}
+              className="text-[10px] bg-white border border-indigo-200 rounded-md px-1.5 py-0.5 text-indigo-700 font-bold cursor-pointer"
+              title="Reply language"
+              dir="ltr"
+            >
+              <option value="auto">Auto</option>
+              <option value="en">English</option>
+              <option value="ar">العربية</option>
+            </select>
           </div>
 
           {/* Messages Container */}

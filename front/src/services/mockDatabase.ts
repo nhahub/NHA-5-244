@@ -180,6 +180,44 @@ function rewriteIdRefs(state: any, map: Map<string, string>): void {
   }
 }
 
+/**
+ * Round 19: one account per email. Duplicate profile rows (same email, different
+ * ids: the built-in admin seed plus the server copy) are merged into a single
+ * row. A real server id (uuid) wins over a local one; references to the dropped
+ * ids are rewritten to the kept id. Returns how many rows were removed.
+ */
+function dedupeProfilesByEmail(state: any): number {
+  if (!state || !Array.isArray(state.profiles)) return 0;
+  const groups = new Map<string, any[]>();
+  for (const p of state.profiles) {
+    const key = p && p.email ? String(p.email).trim().toLowerCase() : '';
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(p);
+  }
+  const remap = new Map<string, string>();
+  const drop = new Set<any>();
+  for (const rows of groups.values()) {
+    if (rows.length < 2) continue;
+    const keep = rows.find((r) => isUuid(r.id)) || rows[0];
+    for (const r of rows) {
+      if (r === keep) continue;
+      for (const [k, v] of Object.entries(r)) {
+        if ((keep as any)[k] === undefined || (keep as any)[k] === null || (keep as any)[k] === '') (keep as any)[k] = v;
+      }
+      if (r.id !== keep.id) remap.set(r.id, keep.id);
+      drop.add(r);
+    }
+  }
+  if (drop.size === 0) return 0;
+  state.profiles = state.profiles.filter((p: any) => !drop.has(p));
+  // Same id twice (no email difference): keep the first.
+  const seen = new Set<string>();
+  state.profiles = state.profiles.filter((p: any) => (seen.has(p.id) ? false : (seen.add(p.id), true)));
+  if (remap.size > 0) rewriteIdRefs(state, remap);
+  return drop.size;
+}
+
 export type DatabaseState = ReturnType<typeof getInitialData>;
 
 class MockDatabaseService {
@@ -252,6 +290,8 @@ class MockDatabaseService {
           claimed = remap.size;
         }
       }
+      const dupBefore = dedupeProfilesByEmail(state);
+      claimed += dupBefore;
       const nameOf = (table: string) =>
         Object.entries({
           profiles: 'profiles', courses: 'courses', course_groups: 'groups',
@@ -377,6 +417,7 @@ class MockDatabaseService {
       // Snapshot only what the server actually has: local rows the server is
       // missing (e.g. a group or lesson created on this device) stay pending
       // and the persist below pushes them up.
+      claimed += dedupeProfilesByEmail(state);
       this.syncSnapshot = snapshotForServerRows(this.state, tables);
       if (merged > 0 || claimed > 0 || prunedExams > 0 || prunedOther > 0) {
         this.persist();
@@ -461,10 +502,13 @@ class MockDatabaseService {
             parsed.profiles = parsed.profiles.filter((p: any) => !legacyDummyIds.includes(p.id));
             const staff = getInitialData().profiles;
             staff.forEach((s) => {
-              if (!parsed.profiles.some((p: any) => p.id === s.id)) {
+              const sameEmail = (p: any) =>
+                p.email && s.email && String(p.email).trim().toLowerCase() === String(s.email).trim().toLowerCase();
+              if (!parsed.profiles.some((p: any) => p.id === s.id || sameEmail(p))) {
                 parsed.profiles.push(s);
               }
             });
+            dedupeProfilesByEmail(parsed);
           }
 
           if (Array.isArray(parsed.examAttempts)) {
@@ -1050,7 +1094,14 @@ class MockDatabaseService {
   }
 
   getProfiles(): Profile[] {
-    return [...this.state.profiles];
+    // Never show the same account twice (same email), even if a stale copy lingers.
+    const seen = new Set<string>();
+    return this.state.profiles.filter((p) => {
+      const key = p.email ? p.email.trim().toLowerCase() : p.id;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   getStudents(): Profile[] {
@@ -1986,31 +2037,166 @@ class MockDatabaseService {
     return { success: true, message: `تم حذف (${student.full_name}) من قائمة طلابك` };
   }
 
-  // Admin: permanently delete a user (student/parent/teacher/assistant) and their linked data
-  deleteUserByAdmin(userId: string, adminId: string): { success: boolean; message: string } {
+  // Round 21: what deleting a user removes (shown in the confirm dialog).
+  describeUserDeletion(userId: string): string {
+    const target = this.state.profiles.find((p) => p.id === userId);
+    if (!target) return '';
+    const parts: string[] = ['حسابه'];
+    if (target.role === 'teacher' || target.role === 'assistant') {
+      const courseIds = new Set(this.state.courses.filter((c) => c.created_by === userId).map((c) => c.id));
+      const groupIds = new Set(
+        this.state.groups.filter((g) => g.teacher_id === userId || courseIds.has(g.course_id)).map((g) => g.id)
+      );
+      const sessionIds = new Set(this.state.sessions.filter((s) => groupIds.has(s.group_id)).map((s) => s.id));
+      const examCount = this.state.exams.filter((e) => sessionIds.has(e.session_id)).length;
+      const materialCount = this.state.courseMaterials.filter(
+        (m) => m.uploaded_by === userId || (m.course_id && courseIds.has(m.course_id)) || (m.session_id && sessionIds.has(m.session_id))
+      ).length;
+      if (courseIds.size) parts.push(`${courseIds.size} كورس`);
+      if (groupIds.size) parts.push(`${groupIds.size} مجموعة`);
+      if (sessionIds.size) parts.push(`${sessionIds.size} حصة`);
+      if (examCount) parts.push(`${examCount} امتحان`);
+      if (materialCount) parts.push(`${materialCount} مذكرة/ملف`);
+      parts.push('مستحقاته وأرباحه ومساحة العمل بتاعته');
+    } else if (target.role === 'student') {
+      parts.push('تسجيلاته وحضوره ومحاولات الامتحانات ومدفوعاته');
+    } else if (target.role === 'parent') {
+      parts.push('ربطه بالطلاب');
+    }
+    return `هيتم مسح: ${parts.join('، ')}.`;
+  }
+
+  // Round 21: permanently delete a user and everything he owns. For a
+  // teacher/assistant the server rows go first, in foreign-key order:
+  // courses cascade to groups → lessons → exams/questions/attempts,
+  // enrollments, materials, billing and group-linked compensation; then his
+  // own compensation/earnings/notes/assignments/materials/workspace; then
+  // the auth account (which cascades to the profile). This is why the old
+  // delete failed silently: the profile can't go while he still owns rows.
+  // Rows that belong to other people (payments, attendance, complaints,
+  // graded submissions) are kept with the reference to him cleared. If any
+  // server step fails, nothing is removed locally and the error is shown.
+  async deleteUserByAdmin(userId: string, adminId: string): Promise<{ success: boolean; message: string }> {
     const target = this.state.profiles.find((p) => p.id === userId);
     if (!target) return { success: false, message: 'المستخدم غير موجود' };
     if (target.role === 'admin') return { success: false, message: 'لا يمكن حذف حساب إدارة عامة' };
     if (target.id === adminId) return { success: false, message: 'لا يمكنك حذف حسابك بنفسك' };
     const name = target.full_name;
     const role = target.role;
+    const isTeacher = role === 'teacher' || role === 'assistant';
+
+    const courseIds = new Set(this.state.courses.filter((c) => c.created_by === userId).map((c) => c.id));
+    const groupIds = new Set(
+      this.state.groups.filter((g) => g.teacher_id === userId || courseIds.has(g.course_id)).map((g) => g.id)
+    );
+    const sessionIds = new Set(this.state.sessions.filter((s) => groupIds.has(s.group_id)).map((s) => s.id));
+    const examIds = new Set(this.state.exams.filter((e) => sessionIds.has(e.session_id)).map((e) => e.id));
+    const ownedMaterials = this.state.courseMaterials.filter(
+      (m) => m.uploaded_by === userId || (m.course_id && courseIds.has(m.course_id)) || (m.session_id && sessionIds.has(m.session_id))
+    );
+    const fileUrls = Array.from(
+      new Set(
+        [
+          ...this.state.sessions.filter((s) => sessionIds.has(s.id)).map((s) => s.materials_url),
+          ...ownedMaterials.map((m) => m.file_url),
+        ].filter(Boolean) as string[]
+      )
+    );
+
+    if (isUuid(userId)) {
+      const sid = syncId(userId);
+      const fail = (where: string, err: any) => ({
+        success: false,
+        message: `تعذر حذف ${where} من السيرفر: ${err?.message || err}. مفيش حاجة اتمسحت — جرب تاني.`,
+      });
+      try {
+        if (isTeacher) {
+          let r = await supabaseAdmin.from('courses').delete().eq('created_by', sid);
+          if (r.error) return fail('الكورسات', r.error);
+          // Groups he teaches, even in courses someone else created
+          // (course cascade only covers his own courses).
+          r = await supabaseAdmin.from('course_groups').delete().eq('teacher_id', sid);
+          if (r.error) return fail('المجموعات', r.error);
+          r = await supabaseAdmin.from('teacher_compensation').delete().eq('teacher_id', sid);
+          if (r.error) return fail('مستحقات المعلم', r.error);
+          r = await supabaseAdmin.from('teacher_earnings').delete().eq('teacher_id', sid);
+          if (r.error) return fail('أرباح المعلم', r.error);
+          r = await supabaseAdmin.from('student_notes').delete().eq('teacher_id', sid);
+          if (r.error) return fail('ملاحظات المعلم', r.error);
+          r = await supabaseAdmin.from('assignments').delete().eq('created_by', sid);
+          if (r.error) return fail('الواجبات', r.error);
+          r = await supabaseAdmin.from('course_materials').delete().eq('uploaded_by', sid);
+          if (r.error) return fail('المذكرات', r.error);
+          r = await supabaseAdmin.from('workspaces').delete().eq('owner_id', sid);
+          if (r.error) return fail('مساحة العمل', r.error);
+          // Other people's rows stay; only the link to him is cleared.
+          r = await supabaseAdmin.from('attendance').update({ recorded_by: null }).eq('recorded_by', sid);
+          if (r.error) return fail('سجلات الحضور', r.error);
+          r = await supabaseAdmin.from('student_payments').update({ recorded_by: null }).eq('recorded_by', sid);
+          if (r.error) return fail('المدفوعات', r.error);
+          r = await supabaseAdmin.from('student_payments').update({ waived_by: null }).eq('waived_by', sid);
+          if (r.error) return fail('المدفوعات', r.error);
+          r = await supabaseAdmin.from('assignment_submissions').update({ graded_by: null }).eq('graded_by', sid);
+          if (r.error) return fail('تصحيح الواجبات', r.error);
+          r = await supabaseAdmin.from('complaints').update({ assigned_to: null }).eq('assigned_to', sid);
+          if (r.error) return fail('الشكاوى', r.error);
+          // payment_transactions.recorded_by is NOT NULL: reassign to the
+          // admin doing the deletion so the financial record survives.
+          r = await supabaseAdmin.from('payment_transactions').update({ recorded_by: syncId(adminId) }).eq('recorded_by', sid);
+          if (r.error) return fail('حركات الدفع', r.error);
+        }
+        // Delete the profile row directly: foreign keys block it while he
+        // still owns rows (that is why the old delete failed silently), so
+        // this runs after everything above. The auth account goes next;
+        // if it is already gone or refuses, the profile is still removed.
+        const r = await supabaseAdmin.from('profiles').delete().eq('id', sid);
+        if (r.error) return fail('الحساب', r.error);
+        await deleteAuthUserInSupabase(userId).catch(() => {});
+      } catch (err: any) {
+        return fail('البيانات', err);
+      }
+    }
 
     this.state.profiles = this.state.profiles.filter((p) => p.id !== userId);
-    this.state.enrollments = this.state.enrollments.filter((e) => e.student_id !== userId);
-    this.state.videoPlays = this.state.videoPlays.filter((v) => v.student_id !== userId);
-    this.state.examAttempts = this.state.examAttempts.filter((a) => a.student_id !== userId);
+    this.state.courses = this.state.courses.filter((c) => !courseIds.has(c.id));
+    this.state.groups = this.state.groups.filter((g) => !groupIds.has(g.id));
+    this.state.enrollments = this.state.enrollments.filter((e) => e.student_id !== userId && !groupIds.has(e.group_id));
+    this.state.sessions = this.state.sessions.filter((s) => !sessionIds.has(s.id));
+    this.state.videoPlays = this.state.videoPlays.filter((v) => v.student_id !== userId && !sessionIds.has(v.session_id));
+    this.state.exams = this.state.exams.filter((e) => !examIds.has(e.id));
+    this.state.examAttempts = this.state.examAttempts.filter((a) => a.student_id !== userId && !examIds.has(a.exam_id));
+    this.state.assignments = this.state.assignments.filter((a) => a.created_by !== userId && !groupIds.has(a.group_id));
     this.state.submissions = this.state.submissions.filter((s) => s.student_id !== userId);
-    this.state.attendance = this.state.attendance.filter((a) => a.student_id !== userId);
+    this.state.attendance = this.state.attendance.filter((a) => a.student_id !== userId && !sessionIds.has(a.session_id));
+    this.state.attendance.forEach((a) => {
+      if (a.recorded_by === userId) a.recorded_by = undefined;
+    });
+    this.state.studentPayments = this.state.studentPayments.filter((p) => p.student_id !== userId && !groupIds.has(p.group_id));
+    this.state.studentPayments.forEach((p) => {
+      if (p.recorded_by === userId) p.recorded_by = undefined;
+      if (p.waived_by === userId) p.waived_by = undefined;
+    });
+    this.state.paymentTransactions.forEach((t) => {
+      if (t.recorded_by === userId) t.recorded_by = adminId;
+    });
+    this.state.teacherComp = this.state.teacherComp.filter((c) => c.teacher_id !== userId && !groupIds.has(c.group_id));
+    this.state.teacherEarnings = this.state.teacherEarnings.filter((e) => e.teacher_id !== userId && !groupIds.has(e.group_id));
+    this.state.studentNotes = this.state.studentNotes.filter(
+      (n) => n.teacher_id !== userId && n.student_id !== userId && !groupIds.has(n.group_id)
+    );
+    this.state.courseMaterials = this.state.courseMaterials.filter(
+      (m) => m.uploaded_by !== userId && !(m.course_id && courseIds.has(m.course_id)) && !(m.session_id && sessionIds.has(m.session_id))
+    );
     this.state.notifications = this.state.notifications.filter((n) => n.user_id !== userId);
-    this.state.studentNotes = this.state.studentNotes.filter((n) => n.student_id !== userId);
     this.state.parentLinks = this.state.parentLinks.filter((l) => l.student_id !== userId && l.parent_id !== userId);
     this.state.complaints = this.state.complaints.filter((c) => c.submitted_by !== userId);
+    this.state.complaints.forEach((c) => {
+      if (c.assigned_to === userId) c.assigned_to = undefined;
+    });
     const convIds = this.state.aiConversations.filter((c) => c.user_id === userId).map((c) => c.id);
     this.state.aiConversations = this.state.aiConversations.filter((c) => c.user_id !== userId);
     this.state.aiMessages = this.state.aiMessages.filter((m) => !convIds.includes(m.conversation_id));
-
-    // Best-effort delete from Supabase Auth; profiles row cascades in DB
-    deleteAuthUserInSupabase(userId).catch(() => {});
+    if (this.state.currentUserId === userId) this.state.currentUserId = adminId;
 
     callAuditWorkflow({
       action: `${role}.deleted`,
@@ -2019,11 +2205,26 @@ class MockDatabaseService {
       actor_id: adminId,
       actor_role: 'admin',
       source: 'EduFlow Admin Portal',
-      details: { full_name: name },
+      details: {
+        full_name: name,
+        courses: courseIds.size,
+        groups: groupIds.size,
+        sessions: sessionIds.size,
+        exams: examIds.size,
+        materials: ownedMaterials.length,
+      },
     }).catch(() => {});
 
     this.persist();
-    return { success: true, message: `تم حذف (${name}) وكل بياناته نهائياً من المنظومة` };
+
+    // Uploaded files: remove from Storage when nothing else uses the same file.
+    let fileNote = '';
+    for (const url of fileUrls) {
+      if (this.fileUrlStillUsed(url)) continue;
+      const r = await deleteMaterialFileFromSupabase(url);
+      if (!r.ok) fileNote = ' (فيه ملف مرفوع فضل في Storage، امسحه يدوي لو عايز)';
+    }
+    return { success: true, message: `تم حذف (${name}) وكل بياناته نهائياً من السيرفر والتطبيق.${fileNote}` };
   }
 
   // Admin: change a user's role (permissions control)
